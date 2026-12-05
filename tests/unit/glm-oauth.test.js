@@ -8,7 +8,7 @@ vi.mock("../../open-sse/utils/proxyFetch.js", () => ({
 }));
 
 import { proxyAwareFetch } from "../../open-sse/utils/proxyFetch.js";
-import glmOauthProvider from "../../src/lib/oauth/providers/glm.js";
+import glmOauthProvider, { refreshGlmProjectAccessToken } from "../../src/lib/oauth/providers/glm.js";
 import { getProvider } from "../../src/lib/oauth/providers";
 import { PROVIDERS as TRANSPORTS, PROVIDER_OAUTH } from "../../open-sse/providers/index.js";
 import { USAGE_SUPPORTED_PROVIDERS } from "../../src/shared/constants/providers.js";
@@ -16,7 +16,7 @@ import { getUsageForProvider } from "../../open-sse/services/usage.js";
 import { DefaultExecutor } from "../../open-sse/executors/default.js";
 
 const ANTHROPIC_URL = "https://api.z.ai/api/anthropic/v1/messages";
-const PLAN_KEY = "key123.secret456";
+const PLAN_KEY = "pat-short-lived-token";
 
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
@@ -112,8 +112,11 @@ describe("glm OAuth flow (ZCode CLI poll protocol)", () => {
         if (u.pathname.endsWith("/api_keys")) {
           return jsonResponse({ code: 200, data: { apiKey: "key123", name: "zcode-api-key" } });
         }
-        if (u.pathname.endsWith("/copy/key123")) {
-          return jsonResponse({ code: 200, data: { secretKey: "secret456" } });
+        if (u.pathname.endsWith("/key123/access_tokens")) {
+          return jsonResponse({ code: 200, data: {
+            enable: true, accessToken: PLAN_KEY, tokenType: "Bearer",
+            expiresIn: 3600, expiresAt: Math.floor(Date.now() / 1000) + 3600,
+          } });
         }
         return jsonResponse({ code: 500, msg: `unexpected ${url}` }, 500);
       }),
@@ -149,29 +152,34 @@ describe("glm OAuth flow (ZCode CLI poll protocol)", () => {
 
     expect(result.ok).toBe(true);
     expect(result.data.access_token).toBe(PLAN_KEY);
+    expect(result.data._zaiAccessToken).toBe("zai-oauth-token");
+    expect(result.data._planTokenExpiresIn).toBe(3600);
     expect(result.data._zcodeJwtToken).toBe("zcode-jwt");
 
-    // derivation chain: business login → customer info → api_keys create → copy
+    // derivation chain: business login → customer info → api_keys create → short-lived PAT
     const urls = calls.map((c) => c.url);
     expect(urls).toContain("https://api.z.ai/api/auth/z/login");
     expect(urls).toContain("https://api.z.ai/api/biz/customer/getCustomerInfo");
     expect(urls).toContain("https://api.z.ai/api/biz/v1/organization/org-1/projects/p-1/api_keys");
     expect(urls).toContain(
-      "https://api.z.ai/api/biz/v1/organization/org-1/projects/p-1/api_keys/copy/key123",
+      "https://api.z.ai/api/biz/v1/organization/org-1/projects/p-1/api_keys/key123/access_tokens",
     );
+    expect(urls.some((url) => url.includes("/copy/"))).toBe(false);
   });
 
-  it("mapTokens stores the plan key + account identity (no refresh token)", () => {
+  it("mapTokens stores the OAuth session for PAT renewal + account identity", () => {
     const tokens = glmOauthProvider.mapTokens({
       access_token: PLAN_KEY,
+      _zaiAccessToken: "zai-oauth-token",
+      _planTokenExpiresIn: 3600,
+      _zaiKeyLocation: { organizationId: "org-1", projectId: "p-1", apiKeyId: "key123" },
       _zcodeJwtToken: "zcode-jwt",
-      _zaiBusinessToken: "zai-business-jwt",
-      _zaiRefreshToken: "zai-refresh-token",
       _zcodeUser: { user_id: "u-1", name: "Feavy", email: "feavy@example.com" },
     });
 
     expect(tokens.accessToken).toBe(PLAN_KEY);
-    expect(tokens.refreshToken).toBeNull();
+    expect(tokens.refreshToken).toBe("zai-oauth-token");
+    expect(tokens.expiresIn).toBe(3600);
     expect(tokens.email).toBe("feavy@example.com");
     expect(tokens.displayName).toBe("Feavy");
     expect(tokens.providerSpecificData).toMatchObject({
@@ -179,9 +187,25 @@ describe("glm OAuth flow (ZCode CLI poll protocol)", () => {
       username: "Feavy",
       userId: "u-1",
       zcodeJwtToken: "zcode-jwt",
-      zaiBusinessToken: "zai-business-jwt",
-      zaiRefreshToken: "zai-refresh-token",
+      zaiOrganizationId: "org-1",
+      zaiProjectId: "p-1",
+      zaiApiKeyId: "key123",
     });
+  });
+
+  it("renews the short-lived PAT using the saved Z.ai OAuth session", async () => {
+    const result = await refreshGlmProjectAccessToken({
+      refreshToken: "zai-oauth-token",
+      providerSpecificData: {
+        zaiOrganizationId: "org-1",
+        zaiProjectId: "p-1",
+        zaiApiKeyId: "key123",
+      },
+    });
+    expect(result.accessToken).toBe(PLAN_KEY);
+    expect(result.expiresIn).toBe(3600);
+    expect(calls.some((call) => call.url.includes("/key123/access_tokens"))).toBe(true);
+    expect(calls.some((call) => call.url.includes("/copy/"))).toBe(false);
   });
 
   it("fails cleanly without the poll token (restart required)", async () => {
