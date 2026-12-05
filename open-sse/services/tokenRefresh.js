@@ -42,7 +42,6 @@ export {
   refreshWindsurfToken,
   refreshMiniMaxCodeToken,
   refreshNousToken,
-  refreshGlmToken,
   classifyOAuthRefreshError,
 };
 

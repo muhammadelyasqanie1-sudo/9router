@@ -267,8 +267,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
 
   const { provider, model } = modelInfo;
 
-  // Enforce the administrator's disabled-model policy at the API boundary,
-  // including direct API requests and models reached through combo fallback.
+  // Enforce the administrator's disabled-model policy at the API boundary.
   const disabledModels = await getDisabledModels();
   const providerAlias = getProviderAlias(provider) || provider;
   const disabledIds = new Set([
@@ -348,6 +347,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       ponytailLevel: chatSettings.ponytailLevel || "full",
       customPromptEnabled: !!chatSettings.customPromptEnabled,
       customPrompt: chatSettings.customPrompt || "",
+      reaAllowEnabled: !!chatSettings.reaAllowEnabled,
       pxpipeEnabled: !!chatSettings.pxpipeEnabled,
       pxpipeMinChars: chatSettings.pxpipeMinChars,
       pxpipeTimeoutMs: chatSettings.pxpipeTimeoutMs,
