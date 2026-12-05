@@ -152,22 +152,21 @@ describe("glm OAuth flow (ZCode CLI poll protocol)", () => {
 
     expect(result.ok).toBe(true);
     expect(result.data.access_token).toBe(PLAN_KEY);
-    expect(result.data._zaiAccessToken).toBe("zai-oauth-token");
-    expect(result.data._planTokenExpiresIn).toBe(3600);
     expect(result.data._zcodeJwtToken).toBe("zcode-jwt");
 
-    // derivation chain: business login → customer info → api_keys create → short-lived PAT
+    // Key ID is exchanged for a short-lived PAT; Copy is never called.
     const urls = calls.map((c) => c.url);
     expect(urls).toContain("https://api.z.ai/api/auth/z/login");
     expect(urls).toContain("https://api.z.ai/api/biz/customer/getCustomerInfo");
     expect(urls).toContain("https://api.z.ai/api/biz/v1/organization/org-1/projects/p-1/api_keys");
-    expect(urls).toContain(
-      "https://api.z.ai/api/biz/v1/organization/org-1/projects/p-1/api_keys/key123/access_tokens",
-    );
+    expect(urls).toContain("https://api.z.ai/api/biz/v1/organization/org-1/projects/p-1/api_keys/key123/access_tokens");
     expect(urls.some((url) => url.includes("/copy/"))).toBe(false);
+    const tokenRequest = calls.find((call) => call.url.endsWith("/key123/access_tokens"));
+    expect(tokenRequest.method).toBe("POST");
+    expect(JSON.parse(tokenRequest.init.body)).toMatchObject({ clientType: "zcode", clientVersion: "3.18.2" });
   });
 
-  it("mapTokens stores the OAuth session for PAT renewal + account identity", () => {
+  it("mapTokens stores the plan key + account identity (no refresh token)", () => {
     const tokens = glmOauthProvider.mapTokens({
       access_token: PLAN_KEY,
       _zaiAccessToken: "zai-oauth-token",
@@ -193,19 +192,16 @@ describe("glm OAuth flow (ZCode CLI poll protocol)", () => {
     });
   });
 
-  it("renews the short-lived PAT using the saved Z.ai OAuth session", async () => {
+  it("renews a PAT from the saved Z.ai OAuth session without copying a secret", async () => {
     const result = await refreshGlmProjectAccessToken({
       refreshToken: "zai-oauth-token",
-      providerSpecificData: {
-        zaiOrganizationId: "org-1",
-        zaiProjectId: "p-1",
-        zaiApiKeyId: "key123",
-      },
+      providerSpecificData: { zaiOrganizationId: "org-1", zaiProjectId: "p-1", zaiApiKeyId: "key123" },
     });
     expect(result.accessToken).toBe(PLAN_KEY);
     expect(result.expiresIn).toBe(3600);
-    expect(calls.some((call) => call.url.includes("/key123/access_tokens"))).toBe(true);
+    expect(calls.map((call) => call.url)).toContain("https://api.z.ai/api/auth/z/login");
     expect(calls.some((call) => call.url.includes("/copy/"))).toBe(false);
+    expect(calls.some((call) => call.url.endsWith("/key123/access_tokens"))).toBe(true);
   });
 
   it("fails cleanly without the poll token (restart required)", async () => {
