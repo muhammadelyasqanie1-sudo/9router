@@ -2,8 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Badge, Button } from "@/shared/components";
-import { getModelsByProviderId } from "@/shared/constants/models";
-import { isAnthropicCompatibleProvider, isOpenAICompatibleProvider } from "@/shared/constants/providers";
+import { getProviderAlias, isAnthropicCompatibleProvider, isOpenAICompatibleProvider } from "@/shared/constants/providers";
 
 const STORAGE_KEYS = {
   sessions: "basic-chat.sessions",
@@ -113,21 +112,15 @@ function getProviderLabel(connection) {
   return connection?.name || humanize(connection?.provider || connection?.id || "provider");
 }
 
-function normalizeStaticModel(model, connection) {
-  if (!model?.id) return null;
-  return {
-    id: `${connection.provider}/${model.id}`,
-    requestModel: `${connection.provider}/${model.id}`,
-    name: model.name || model.id,
-    providerId: connection.provider,
-    providerName: getProviderLabel(connection),
-    source: "static",
-  };
-}
-
 function normalizeLiveModel(model, connection) {
   const rawId = typeof model === "string" ? model : model?.id || model?.name || model?.model || "";
   if (!rawId) return null;
+
+  // System One entries are internal routing/classification models, not
+  // user-facing chat models. Sending them through /chat/completions returns
+  // ModelProtocolUnsupported, so never expose them in the chat picker.
+  const modelKind = typeof model === "object" ? (model?.kind || model?.type) : null;
+  if (modelKind === "systemone") return null;
 
   const displayName = typeof model === "string"
     ? model
@@ -144,6 +137,7 @@ function normalizeLiveModel(model, connection) {
     requestModel,
     name: displayName,
     providerId: connection.provider,
+    modelId: rawId,
     providerName: getProviderLabel(connection),
     source: "live",
   };
@@ -232,6 +226,12 @@ export default function BasicChatPageClient() {
           return;
         }
 
+        const disabledRes = await fetch("/api/models/disabled", { cache: "no-store" }).catch(() => null);
+        const disabledData = disabledRes?.ok
+          ? await disabledRes.json().catch(() => ({}))
+          : {};
+        const disabledByProvider = disabledData.disabled || {};
+
         const providerMap = new Map();
 
         for (const connection of connections) {
@@ -258,10 +258,9 @@ export default function BasicChatPageClient() {
           group.providerType = group.providerType || providerType;
           group.connections.push(connection);
 
-          const staticModels = getModelsByProviderId(providerId)
-            .map((model) => normalizeStaticModel(model, connection))
-            .filter(Boolean);
-          group.models.push(...staticModels);
+          // Chat must list only models returned by this connected account's live
+          // provider model endpoint. Registry defaults are not proof of access:
+          // they can include paid, retired, or account-inaccessible models.
         }
 
         const liveResults = await Promise.all(
@@ -284,7 +283,12 @@ export default function BasicChatPageClient() {
           const providerId = result.connection.provider || result.connection.id;
           const group = providerMap.get(providerId);
           if (!group) continue;
-          group.models.push(...result.models);
+          const providerAlias = getProviderAlias(providerId) || providerId;
+          const disabledIds = new Set([
+            ...(Array.isArray(disabledByProvider[providerId]) ? disabledByProvider[providerId] : []),
+            ...(Array.isArray(disabledByProvider[providerAlias]) ? disabledByProvider[providerAlias] : []),
+          ]);
+          group.models.push(...result.models.filter((model) => !disabledIds.has(model.modelId)));
         }
 
         const normalized = Array.from(providerMap.values())
