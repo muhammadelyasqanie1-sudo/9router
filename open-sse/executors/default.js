@@ -10,6 +10,7 @@ import { proxyAwareFetch } from "../utils/proxyFetch.js";
 import { injectReasoningContent } from "../utils/reasoningContentInjector.js";
 import { stripUnsupportedParams } from "../translator/concerns/paramSupport.js";
 import { extractClaudeSessionIdFromUserId } from "../utils/claudeCloaking.js";
+import { refreshGlmProjectAccessToken } from "../../src/lib/oauth/providers/glm.js";
 import { wantsGeminiLongDecode, withGeminiLongDecode } from "../utils/geminiLongDecode.js";
 
 // Auth header descriptors — derived from registry transport.auth, fallback to hardcoded defaults.
@@ -303,6 +304,7 @@ export class DefaultExecutor extends BaseExecutor {
 
     const refreshers = {
       claude: () => this.refreshFromGrant(credentials, proxyOptions),
+      glm: () => refreshGlmProjectAccessToken(credentials),
       codex: () => this.refreshFromGrant(credentials, proxyOptions),
       iflow: () => this.refreshIflow(credentials.refreshToken, proxyOptions),
       gemini: () => this.refreshFromGrant(credentials, proxyOptions),
