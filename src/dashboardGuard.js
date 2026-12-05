@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { getSettings, validateApiKey } from "@/lib/localDb";
 import { getConsistentMachineId } from "@/shared/utils/machineId";
 import { verifyDashboardAuthToken } from "@/lib/auth/dashboardSession";
+import { isControlPlaneMode, getControlPlaneActor, actorHasPermission, requiredControlPlanePermission, isSuperadminOnlyControlPlaneRoute } from "@/lib/auth/controlPlaneAccess";
 import { hasTrustedPeerHeaders } from "@/lib/auth/trustedPeer";
 
 const CLI_TOKEN_HEADER = "x-9r-cli-token";
@@ -90,6 +91,9 @@ const LOCAL_ONLY_PATHS = [
   "/api/auth/reset-password",
   "/api/headroom/start",
   "/api/headroom/stop",
+  "/api/headroom/extras",
+  "/api/pxpipe/install",
+  "/api/pxpipe/start",
   "/api/headroom/proxy",
 ];
 
@@ -136,6 +140,10 @@ export function isLocalRequest(request) {
     } catch { return false; }
   }
   return true;
+}
+
+function isLocalOnlyPath(pathname) {
+  return LOCAL_ONLY_PATHS.some((p) => pathname.startsWith(p));
 }
 
 function isPublicLlmApi(pathname) {
@@ -186,6 +194,7 @@ async function loadSettings() {
 }
 
 async function isAuthenticated(request) {
+  if (isControlPlaneMode()) return !!(await getControlPlaneActor(request));
   if (await hasValidToken(request)) return true;
   const settings = await loadSettings();
   if (settings && settings.requireLogin === false) return true;
@@ -206,13 +215,82 @@ export const __test__ = {
   extractApiKey,
   canAccessPublicLlmApi,
   canAccessLocalOnlyRoute,
+  isLocalOnlyPath,
 };
 
 export async function proxy(request) {
   const { pathname } = request.nextUrl;
 
+  // Cookie-authenticated control-plane mutations must originate from this
+  // exact origin. SameSite=Lax is defense-in-depth, not the sole CSRF control.
+  // CLI/API-key clients without the dashboard cookie keep their own auth path.
+  if (
+    isControlPlaneMode() &&
+    request.cookies.get("auth_token")?.value &&
+    !["GET", "HEAD", "OPTIONS"].includes(String(request.method).toUpperCase()) &&
+    !isPublicLlmApi(pathname)
+  ) {
+    const expectedOrigin = new URL(request.url).origin;
+    const originHeader = request.headers.get("origin");
+    const refererHeader = request.headers.get("referer");
+    const fetchSite = request.headers.get("sec-fetch-site");
+    let requestOrigin = null;
+    try {
+      if (originHeader) requestOrigin = new URL(originHeader).origin;
+      else if (refererHeader) requestOrigin = new URL(refererHeader).origin;
+    } catch {
+      requestOrigin = null;
+    }
+    if (
+      fetchSite === "cross-site" ||
+      !requestOrigin ||
+      requestOrigin !== expectedOrigin
+    ) {
+      return NextResponse.json({ error: "Cross-origin request blocked" }, { status: 403 });
+    }
+  }
+
+  // AFG AI control-plane policy: enforce an active, role-bearing database
+  // identity on every dashboard and management API request. Inference keeps
+  // its existing API-key authentication path.
+  if (isControlPlaneMode()) {
+    if (isLocalOnlyPath(pathname) && !(await canAccessLocalOnlyRoute(request))) {
+      return NextResponse.json({ error: "Local only: CLI token or authenticated local browser required" }, { status: 403 });
+    }
+    const publicControlPlanePaths = new Set([
+      "/api/health", "/api/init", "/api/locale",
+      "/api/auth/login", "/api/auth/logout", "/api/auth/status",
+      "/api/version",
+    ]);
+    if (pathname.startsWith("/api/") && publicControlPlanePaths.has(pathname)) {
+      return NextResponse.next();
+    }
+    if (isPublicLlmApi(pathname)) {
+      // Continue to the existing API-key gate below.
+    } else if (pathname === "/control-plane" || pathname.startsWith("/api/") || pathname.startsWith("/dashboard")) {
+      const actor = await getControlPlaneActor(request);
+      if (!actor) {
+        if (pathname.startsWith("/dashboard") || pathname === "/control-plane") {
+          return NextResponse.redirect(new URL("/login?next=%2Fcontrol-plane", request.url));
+        }
+        return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+      }
+      if (isSuperadminOnlyControlPlaneRoute(pathname) && actor.role !== "superadmin") {
+        return NextResponse.json({ error: "Superadministrator required" }, { status: 403 });
+      }
+      const permission = pathname.startsWith("/dashboard")
+        ? "dashboard:access"
+        : requiredControlPlanePermission(pathname, request.method);
+      if (!actorHasPermission(actor, permission)) {
+        return NextResponse.json({ error: "Forbidden", requiredPermission: permission }, { status: 403 });
+      }
+      if (pathname === "/control-plane") return NextResponse.redirect(new URL("/dashboard/admin", request.url));
+      return NextResponse.next();
+    }
+  }
+
   // Local-only gate for spawn-capable / host-secret routes.
-  if (LOCAL_ONLY_PATHS.some((p) => pathname.startsWith(p))) {
+  if (isLocalOnlyPath(pathname)) {
     if (!(await canAccessLocalOnlyRoute(request))) {
       return NextResponse.json({ error: "Local only: CLI token required" }, { status: 403 });
     }
@@ -240,7 +318,8 @@ export async function proxy(request) {
 
   // Protect all dashboard routes
   if (pathname.startsWith("/dashboard")) {
-    let requireLogin = true;
+    // Control-plane deployments force login even when the legacy setting is off.
+    let requireLogin = isControlPlaneMode();
     let tunnelDashboardAccess = true;
 
     try {
