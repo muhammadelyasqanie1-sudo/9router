@@ -1,25 +1,10 @@
 import crypto from "crypto";
 import { GLM_OAUTH_CONFIG } from "../constants/oauth.js";
 
-// Zai GLM Coding OAuth — CLI polling flow (mirrors the official
-// ZCode CLI, apps/zcode-cli packages/adapters/src/auth/cli-oauth.ts +
-// coding-plan-api-key.ts). No PKCE and no local callback server:
-//
-//   1) POST {cliInitUrl}   Authorization: Bearer <pollToken>  {"provider":"zai"}
-//        → { code: 0, data: { authorize_url, flow_id, poll_interval_sec, expires_at } }
-//   2) Browser opens authorize_url; user signs in with the Z.ai account
-//   3) GET {cliPollUrl}/<flow_id>   Authorization: Bearer <pollToken>
-//        → { data: { status: "pending" } } until
-//          { data: { status: "ready", token, user, accessToken, refreshToken? } }
-//   4) accessToken (Z.AI OAuth token) → POST {businessLoginUrl} {"token": ...}
-//        → { data: { access_token } } (platform business JWT)
-//   5) Business JWT → coding-plan API key via getCustomerInfo → api_keys
-//      list/create("zcode-api-key") → copy → "apiKey.secretKey"
-//
-// The coding-plan API key is the long-lived model credential; the ZAI OAuth
-// provider has no refresh_token grant, so expiry means re-login (same as the
-// official CLI). zcode JWT + business token ride along in providerSpecificData
-// for quota/usage and debugging.
+// Z.ai GLM Coding Plan OAuth via the official ZCode CLI polling flow.
+// The model credential is a short-lived Project Access Token (PAT), never a
+// copied API-key secret. The Z.ai OAuth access token is retained as the
+// refresh credential so the PAT can be re-issued before it expires.
 const glm = {
   config: GLM_OAUTH_CONFIG,
   flowType: "device_code",
@@ -35,7 +20,7 @@ const glm = {
     });
     if (!response.ok) {
       const error = await response.text();
-      throw new Error(`ZCode OAuth init failed: ${error}`);
+      throw new Error(`ZCode OAuth init failed (HTTP ${response.status}): ${error.slice(0, 160)}`);
     }
     const payload = await response.json();
     if (!isSuccessCode(payload.code) || !payload.data) {
@@ -48,7 +33,6 @@ const glm = {
     return {
       device_code: data.flow_id,
       verification_uri: data.authorize_url,
-      // expires_at is upstream-absolute; surface a relative deadline for the UI
       expires_in: relativeSeconds(data.expires_at) ?? 300,
       interval: data.poll_interval_sec || 3,
       _zcodePollToken: pollToken,
@@ -57,87 +41,43 @@ const glm = {
   pollToken: async (config, deviceCode, _codeVerifier, extraData) => {
     const pollToken = extraData?._zcodePollToken;
     if (!pollToken) {
-      return {
-        ok: true,
-        data: {
-          error: "access_denied",
-          error_description: "Missing ZCode poll token — restart the login flow",
-        },
-      };
+      return { ok: true, data: { error: "access_denied", error_description: "Missing ZCode poll token — restart the login flow" } };
     }
-
     const response = await fetch(`${config.cliPollUrl}/${encodeURIComponent(deviceCode)}`, {
       headers: { Authorization: `Bearer ${pollToken}` },
     });
     if (!response.ok) {
-      return {
-        ok: true,
-        data: {
-          error: "access_denied",
-          error_description: `ZCode poll failed (HTTP ${response.status})`,
-        },
-      };
+      return { ok: true, data: { error: "access_denied", error_description: `ZCode poll failed (HTTP ${response.status})` } };
     }
-
     const payload = await response.json();
     if (!isSuccessCode(payload.code)) {
-      return {
-        ok: true,
-        data: { error: "access_denied", error_description: payload.msg || "ZCode poll failed" },
-      };
+      return { ok: true, data: { error: "access_denied", error_description: payload.msg || "ZCode poll failed" } };
     }
-
     const data = payload.data || {};
-    if (data.status === "pending") {
-      return { ok: true, data: { error: "authorization_pending" } };
-    }
+    if (data.status === "pending") return { ok: true, data: { error: "authorization_pending" } };
     if (data.status === "failed") {
-      return {
-        ok: true,
-        data: {
-          error: "access_denied",
-          error_description: "ZCode authorization failed or was cancelled",
-        },
-      };
+      return { ok: true, data: { error: "access_denied", error_description: "ZCode authorization failed or was cancelled" } };
     }
     if (data.status !== "ready") {
-      return {
-        ok: true,
-        data: { error: "authorization_pending", error_description: `Unknown status: ${data.status}` },
-      };
+      return { ok: true, data: { error: "authorization_pending", error_description: `Unknown status: ${data.status}` } };
     }
 
-    // ready payload nests the ZAI OAuth tokens under data[providerId] (see
-    // apps/zcode-cli cli-oauth.ts parseReadyData): { status:"ready", token,
-    // user, zai: { access_token, refresh_token? } }. Fall back to top-level
-    // fields for resilience against payload drift.
     const providerData = data[config.providerId] || data[data.providerId] || {};
     const zaiAccessToken =
-      providerData.access_token ||
-      providerData.accessToken ||
-      data.accessToken ||
-      data.access_token;
+      providerData.access_token || providerData.accessToken || data.accessToken || data.access_token;
     if (!zaiAccessToken) {
-      return {
-        ok: true,
-        data: {
-          error: "access_denied",
-          error_description: "ZCode poll response missing access token",
-        },
-      };
+      return { ok: true, data: { error: "access_denied", error_description: "ZCode poll response missing access token" } };
     }
 
-    // ready.accessToken is the Z.AI OAuth token — derive the coding-plan API key
-    const { planApiKey, businessToken } = await resolveCodingPlanApiKey(config, zaiAccessToken);
-
+    const resolved = await resolveCodingPlanProjectToken(config, zaiAccessToken);
     return {
       ok: true,
       data: {
-        access_token: planApiKey,
+        access_token: resolved.token,
+        _zaiAccessToken: zaiAccessToken,
+        _planTokenExpiresIn: resolved.expiresIn,
+        _zaiKeyLocation: resolved.location,
         _zcodeJwtToken: data.token || "",
-        _zaiBusinessToken: businessToken,
-        _zaiRefreshToken:
-          providerData.refresh_token || providerData.refreshToken || data.refresh_token || data.refreshToken || "",
         _zcodeUser: data.user || {},
       },
     };
@@ -147,7 +87,10 @@ const glm = {
     const displayName = user.name || user.email || null;
     return {
       accessToken: tokens.access_token,
-      refreshToken: null,
+      // This field carries the Z.ai OAuth session token for PAT renewal. It is
+      // not a conventional OAuth refresh_token; Z.ai requires re-login if it expires.
+      refreshToken: tokens._zaiAccessToken || null,
+      expiresIn: tokens._planTokenExpiresIn,
       email: user.email || null,
       ...(displayName ? { displayName } : {}),
       providerSpecificData: {
@@ -155,39 +98,63 @@ const glm = {
         username: user.name || undefined,
         userId: user.user_id || undefined,
         zcodeJwtToken: tokens._zcodeJwtToken || undefined,
-        zaiBusinessToken: tokens._zaiBusinessToken || undefined,
-        ...(tokens._zaiRefreshToken ? { zaiRefreshToken: tokens._zaiRefreshToken } : {}),
+        zaiOrganizationId: tokens._zaiKeyLocation?.organizationId,
+        zaiProjectId: tokens._zaiKeyLocation?.projectId,
+        zaiApiKeyId: tokens._zaiKeyLocation?.apiKeyId,
       },
     };
   },
 };
 
-// Business JWT → coding-plan API key ("apiKey.secretKey"). Mirrors ZCode CLI
-// coding-plan-api-key.ts: getCustomerInfo → default org/project → api_keys
-// list/create("zcode-api-key") → copy → secretKey.
-async function resolveCodingPlanApiKey(config, zaiAccessToken) {
+const CLIENT_VERSION = "3.18.2";
+
+// Re-issue a short-lived Project Access Token using the saved Z.ai OAuth session.
+// Only non-secret project/key identifiers are read from providerSpecificData.
+export async function refreshGlmProjectAccessToken(credentials) {
+  const config = GLM_OAUTH_CONFIG;
+  const zaiAccessToken = credentials?.refreshToken;
+  if (!zaiAccessToken) return null;
+  const location = {
+    organizationId: credentials?.providerSpecificData?.zaiOrganizationId,
+    projectId: credentials?.providerSpecificData?.zaiProjectId,
+    apiKeyId: credentials?.providerSpecificData?.zaiApiKeyId,
+  };
+  if (!location.organizationId || !location.projectId || !location.apiKeyId) {
+    throw new Error("Z.ai project access token location is missing; reconnect the account");
+  }
+  const businessToken = await exchangeBusinessToken(config, zaiAccessToken);
+  const token = await issueProjectAccessToken(config, businessToken, location);
+  return {
+    accessToken: token.token,
+    expiresIn: token.expiresIn,
+    providerSpecificData: {
+      zaiOrganizationId: location.organizationId,
+      zaiProjectId: location.projectId,
+      zaiApiKeyId: location.apiKeyId,
+    },
+  };
+}
+
+async function resolveCodingPlanProjectToken(config, zaiAccessToken) {
   const businessToken = await exchangeBusinessToken(config, zaiAccessToken);
   const authHeaders = {
     Authorization: `Bearer ${businessToken}`,
     "Content-Type": "application/json",
   };
-
   const customerInfo = await fetchBusinessJson(
     `${config.apiBaseUrl}/api/biz/customer/getCustomerInfo`,
     { headers: authHeaders },
-    "customer info"
+    "customer info",
   );
   const location = pickOrgAndProject(customerInfo);
-  if (!location) {
-    throw new Error("Unable to resolve Z.ai organization and project for the coding plan");
-  }
+  if (!location) throw new Error("Unable to resolve Z.ai organization and project for the coding plan");
 
   const listUrl =
-    `${config.apiBaseUrl}/api/biz/v1/organization/${location.organizationId}` +
-    `/projects/${location.projectId}/api_keys`;
+    `${config.apiBaseUrl}/api/biz/v1/organization/${encodeURIComponent(location.organizationId)}` +
+    `/projects/${encodeURIComponent(location.projectId)}/api_keys`;
   const keys = (await fetchBusinessJson(listUrl, { headers: authHeaders }, "api keys")) || [];
   let keyEntry = Array.isArray(keys)
-    ? keys.find((item) => item?.name === config.planApiKeyName)
+    ? keys.find((item) => item?.name === config.planApiKeyName && item?.apiKey)
     : null;
   if (!keyEntry) {
     keyEntry = await fetchBusinessJson(
@@ -195,31 +162,44 @@ async function resolveCodingPlanApiKey(config, zaiAccessToken) {
       {
         method: "POST",
         headers: authHeaders,
-        body: JSON.stringify({ name: config.planApiKeyName }),
+        body: JSON.stringify({ name: config.planApiKeyName, usageScene: 1 }),
       },
-      "api key create"
+      "api key create",
     );
   }
+  const apiKeyId = String(keyEntry?.apiKey || "").trim();
+  if (!apiKeyId) throw new Error("Z.ai api_keys response is missing the API key ID");
 
-  const apiKey = keyEntry?.apiKey?.trim();
-  if (!apiKey) {
-    throw new Error("Z.ai api_keys response is missing apiKey");
-  }
-
-  const secret = await fetchBusinessJson(
-    `${listUrl}/copy/${encodeURIComponent(apiKey)}`,
-    { headers: authHeaders },
-    "api key copy"
-  );
-  const secretKey = secret?.secretKey?.trim();
-  if (!secretKey) {
-    throw new Error("Z.ai api key copy response is missing secretKey");
-  }
-
-  return { planApiKey: `${apiKey}.${secretKey}`, businessToken };
+  const keyLocation = { ...location, apiKeyId };
+  const token = await issueProjectAccessToken(config, businessToken, keyLocation);
+  return { ...token, location: keyLocation };
 }
 
-// POST {businessLoginUrl} {"token": <zai oauth token>} → { data: { access_token } }
+async function issueProjectAccessToken(config, businessToken, location) {
+  const url =
+    `${config.apiBaseUrl}/api/biz/v1/organization/${encodeURIComponent(location.organizationId)}` +
+    `/projects/${encodeURIComponent(location.projectId)}/api_keys/${encodeURIComponent(location.apiKeyId)}/access_tokens`;
+  const data = await fetchBusinessJson(
+    url,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${businessToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ clientType: "zcode", clientVersion: CLIENT_VERSION }),
+    },
+    "project access token",
+  );
+  if (data?.enable === false) throw new Error("Z.ai Project Access Token is disabled for this account");
+  const token = String(data?.accessToken || data?.access_token || "").trim();
+  const expiresIn = Number(data?.expiresIn || data?.expires_in);
+  if (!token || !Number.isFinite(expiresIn) || expiresIn <= 0) {
+    throw new Error("Z.ai Project Access Token response is missing token or expiry");
+  }
+  return { token, expiresIn };
+}
+
 async function exchangeBusinessToken(config, zaiAccessToken) {
   const payload = await fetchBusinessJson(
     config.businessLoginUrl,
@@ -228,22 +208,18 @@ async function exchangeBusinessToken(config, zaiAccessToken) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ token: zaiAccessToken }),
     },
-    "Z.ai business login"
+    "business login",
   );
   const token = payload?.access_token?.trim() || payload?.accessToken?.trim();
-  if (!token) {
-    throw new Error("Z.ai business login response is missing access_token");
-  }
+  if (!token) throw new Error("Z.ai business login response is missing access_token");
   return token;
 }
 
-// Business endpoints answer {code, msg, data}; code 0/200 (or absent) = success.
-// data is returned directly (null when missing).
 async function fetchBusinessJson(url, options, label) {
-  const response = await fetch(url, options);
+  const response = await fetch(url, { ...options, signal: options.signal || AbortSignal.timeout(15000) });
   const text = await response.text();
   if (!response.ok) {
-    throw new Error(`Z.ai ${label} request failed (HTTP ${response.status}): ${text.slice(0, 200)}`);
+    throw new Error(`Z.ai ${label} request failed (HTTP ${response.status}): ${text.slice(0, 160)}`);
   }
   let payload;
   try {
@@ -257,30 +233,20 @@ async function fetchBusinessJson(url, options, label) {
   return payload?.data ?? payload ?? null;
 }
 
-// Prefer the org named "默认机构"/"default" and the non-team project named
-// "默认项目"/"default" (projectType "2" = team), falling back to the first entries.
 function pickOrgAndProject(customerInfo) {
-  const organizations = Array.isArray(customerInfo?.organizations)
-    ? customerInfo.organizations
-    : [];
-  const personalOrgs = organizations
+  const organizations = Array.isArray(customerInfo?.organizations) ? customerInfo.organizations : [];
+  const candidates = organizations
     .map((organization) => ({
       organization,
       projects: (organization?.projects || []).filter(
-        (project) => String(project?.projectType ?? "").trim() !== "2"
+        (project) => String(project?.projectType ?? "").trim() !== "2",
       ),
     }))
-    .filter(({ organization, projects }) =>
-      Boolean(organization?.organizationId && projects.length)
-    );
-  if (!personalOrgs.length) return null;
-
-  const org =
-    personalOrgs.find(({ organization }) => isDefaultName(organization.organizationName)) ||
-    personalOrgs[0];
-  const project =
-    org.projects.find((item) => isDefaultName(item?.projectName)) || org.projects[0];
-  if (!org.organization?.organizationId || !project?.projectId) return null;
+    .filter(({ organization, projects }) => Boolean(organization?.organizationId && projects.length));
+  if (!candidates.length) return null;
+  const org = candidates.find(({ organization }) => isDefaultName(organization.organizationName)) || candidates[0];
+  const project = org.projects.find((item) => isDefaultName(item?.projectName)) || org.projects[0];
+  if (!project?.projectId) return null;
   return { organizationId: org.organization.organizationId, projectId: project.projectId };
 }
 
@@ -288,12 +254,9 @@ function isDefaultName(name) {
   const normalized = String(name || "").trim().toLowerCase();
   return normalized.includes("默认机构") || normalized.includes("默认项目") || normalized === "default";
 }
-
 function isSuccessCode(code) {
   return code === undefined || code === null || code === 0 || code === 200 || code === "0" || code === "200";
 }
-
-// Absolute epoch (s or ms) → seconds from now; null when absent/invalid.
 function relativeSeconds(expiresAt) {
   const raw = Number(expiresAt);
   if (!Number.isFinite(raw) || raw <= 0) return null;
