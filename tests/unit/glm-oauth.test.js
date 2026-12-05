@@ -193,6 +193,21 @@ describe("glm OAuth flow (ZCode CLI poll protocol)", () => {
     });
   });
 
+  it("renews the short-lived PAT using the saved Z.ai OAuth session", async () => {
+    const result = await refreshGlmProjectAccessToken({
+      refreshToken: "zai-oauth-token",
+      providerSpecificData: {
+        zaiOrganizationId: "org-1",
+        zaiProjectId: "p-1",
+        zaiApiKeyId: "key123",
+      },
+    });
+    expect(result.accessToken).toBe(PLAN_KEY);
+    expect(result.expiresIn).toBe(3600);
+    expect(calls.some((call) => call.url.includes("/key123/access_tokens"))).toBe(true);
+    expect(calls.some((call) => call.url.includes("/copy/"))).toBe(false);
+  });
+
   it("fails cleanly without the poll token (restart required)", async () => {
     const result = await glmOauthProvider.pollToken(glmOauthProvider.config, "flow-123", null, {});
     expect(result.data.error).toBe("access_denied");
