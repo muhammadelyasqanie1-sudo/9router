@@ -3,6 +3,7 @@ import { OAUTH_ENDPOINTS, GITHUB_COPILOT, buildKimiHeaders } from "../../config/
 import { proxyAwareFetch } from "../../utils/proxyFetch.js";
 import { dedupRefresh } from "./dedup.js";
 import { buildExternalIdpRefreshParams } from "../../../src/lib/oauth/kiroExternalIdp.js";
+import { refreshGlmProjectAccessToken } from "../../../src/lib/oauth/providers/glm.js";
 
 let _xaiServiceSingleton = null;
 export async function refreshXaiToken(refreshToken, log) {
@@ -704,6 +705,23 @@ export async function refreshWindsurfToken(credentials, log) {
     "windsurf: apiKey is long-lived (no refresh_token flow) — skipping"
   );
   return null;
+}
+
+// Z.ai GLM Coding Plan: refresh the short-lived Project Access Token from the
+// persisted Z.ai OAuth session. The refresh token field intentionally carries
+// the Z.ai OAuth access token; no API-key secret is ever copied or stored.
+export async function refreshGlmToken(credentials, log) {
+  if (!credentials?.refreshToken) return null;
+  return dedupRefresh("glm", credentials.refreshToken, async () => {
+    try {
+      return await refreshGlmProjectAccessToken(credentials);
+    } catch (error) {
+      log?.warn?.("TOKEN_REFRESH", "Z.ai Project Access Token refresh failed", {
+        message: String(error?.message || "unknown").slice(0, 120),
+      });
+      return null;
+    }
+  }, log);
 }
 
 // ── MiniMax Code (mcode) ─────────────────────────────────────────────────────
