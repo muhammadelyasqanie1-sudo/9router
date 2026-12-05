@@ -51,6 +51,10 @@ export default {
     { id: "nvidia/parakeet-ctc-1.1b-asr", name: "Parakeet CTC 1.1B", params: ["language"], kind: "stt" },
     { id: "fastpitch", name: "FastPitch", kind: "tts" },
     { id: "tacotron2", name: "Tacotron2", kind: "tts" },
+    { id: "deepseek-ai/deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash" },
+    { id: "moonshotai/kimi-k3", name: "Kimi K3" },
+    { id: "openai/gpt-oss-120b", name: "GPT-OSS 120B" },
+    { id: "qwen/qwen3-next-80b-a3b-instruct", name: "Qwen3 Next 80B Instruct" },
   ],
   serviceKinds: ["llm","tts","embedding"],
   ttsConfig: {
